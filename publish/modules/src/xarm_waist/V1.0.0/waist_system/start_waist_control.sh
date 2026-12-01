@@ -37,4 +37,4 @@ ip link show can1 | grep -q '<[^>]*UP' || {
     exit 1
 }
 
-exec "$PYTHON_BIN" "$SCRIPT_DIR/waist_control.py"
+exec "$PYTHON_BIN" "$SCRIPT_DIR/waist_control.py" "$@"

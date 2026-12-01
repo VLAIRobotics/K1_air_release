@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """ROS2 + terminal position demo for the two-axis waist."""
 
+import argparse
 import fcntl
 import math
 import os
@@ -113,13 +114,13 @@ class WaistDriver:
             raise RuntimeError("motor feedback not received")
         return math.degrees(pitch.get_position()), math.degrees(yaw.get_position())
 
-    def write(self, pitch_deg, yaw_deg, gains=True):
+    def write(self, pitch_deg, yaw_deg, gains=True, pitch_ff=0.0):
         pitch_kp, pitch_kd = (PITCH_KP, PITCH_KD) if gains else (0.0, 0.0)
         yaw_kp, yaw_kd = (YAW_KP, YAW_KD) if gains else (0.0, 0.0)
         self.arm.mit_control_one(
             self.pitch_index,
             xarm_can.MITParam(
-                pitch_kp, pitch_kd, math.radians(pitch_deg), 0.0, 0.0
+                pitch_kp, pitch_kd, math.radians(pitch_deg), 0.0, pitch_ff if gains else 0.0
             ),
         )
         self.arm.mit_control_one(
@@ -149,7 +150,7 @@ def step_towards(current, target, step):
 
 
 class WaistNode(Node):
-    def __init__(self):
+    def __init__(self, accel_gain=5.0, ff_limit=16.0, ff_slew=200.0, accel_can="can2"):
         super().__init__("waist_control")
         self.lock = threading.Lock()
         self.target = None
@@ -158,21 +159,37 @@ class WaistNode(Node):
         self.last_time = time.monotonic()
         self.cycle_errors = 0
         self.closed = False
+        self.accel = None
+        self.driver = None
 
         self.pub = self.create_publisher(Float64MultiArray, "/waist/state", 10)
         self.sub = self.create_subscription(
             Float64MultiArray, "/waist/cmd", self.ros_command, 10
         )
-        self.driver = WaistDriver()
         try:
+            if accel_gain:
+                import can
+                from waist_pitch_hold import AccelerationFeedforward
+                bus = can.interface.Bus(channel=accel_can, interface="socketcan",
+                                        receive_own_messages=False,
+                                        can_filters=[{"can_id": i, "can_mask": 0x7FF,
+                                                      "extended": False}
+                                                     for i in (0x518, 0x519)])
+                self.accel = AccelerationFeedforward(bus, accel_gain, ff_limit, ff_slew)
+            self.driver = WaistDriver()
             self.command = self.driver.initial_position
             self.target = self.command
             self.feedback = self.command
             self.timer = self.create_timer(1.0 / CONTROL_HZ, self.control_cycle)
         except Exception:
-            self.driver.close()
+            self.close()
             raise
 
+        self.get_logger().info(
+            f"Pitch IMU feedforward: receive-only {accel_can}, gain={accel_gain:g}, "
+            f"limit=+/-{ff_limit:g} Nm, slew={ff_slew:g} Nm/s"
+            if self.accel else "Pitch IMU feedforward disabled"
+        )
         self.get_logger().info(
             f"Waist ready at pitch={self.command[0]:.2f}, yaw={self.command[1]:.2f} deg; "
             "input [pitch_deg, yaw_deg], Ctrl+C to exit"
@@ -219,13 +236,15 @@ class WaistNode(Node):
                 target = self.target
 
             now = time.monotonic()
-            step = MAX_SPEED * min(now - self.last_time, 0.1)
+            dt = now - self.last_time
+            step = MAX_SPEED * min(dt, 0.1)
             self.last_time = now
             self.command = (
                 step_towards(self.command[0], target[0], step),
                 step_towards(self.command[1], target[1], step),
             )
-            self.driver.write(*self.command)
+            ff = self.accel.update(now, time.time(), dt) if self.accel else 0.0
+            self.driver.write(*self.command, pitch_ff=ff)
             self.cycle_errors = 0
         except Exception as exc:
             self.cycle_errors += 1
@@ -240,7 +259,12 @@ class WaistNode(Node):
         if not self.closed:
             self.closed = True
             self.get_logger().info("Disabling waist motors")
-            self.driver.close()
+            try:
+                if self.driver is not None:
+                    self.driver.close()
+            finally:
+                if self.accel is not None:
+                    self.accel.bus.shutdown()
 
 
 def terminal_loop(node):
@@ -262,12 +286,29 @@ def terminal_loop(node):
             print("Pitch and yaw must be numbers")
 
 
-def main():
-    rclpy.init()
+def parse_arguments(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--accel-gain", type=float, default=5.0,
+                        help="Pitch FF gain in Nm/(m/s^2); default 5; 0 disables FF")
+    parser.add_argument("--ff-limit", type=float, default=16.0, help="FF-only torque limit in Nm")
+    parser.add_argument("--ff-slew", type=float, default=200.0, help="FF torque rate limit in Nm/s")
+    parser.add_argument("--accel-can", default="can2", help="IMU telemetry interface; receive only")
+    args, ros_args = parser.parse_known_args(argv)
+    if not math.isfinite(args.accel_gain) or not math.isfinite(args.ff_limit) or args.ff_limit <= 0:
+        parser.error("gain must be finite and FF limit must be finite and positive")
+    if not math.isfinite(args.ff_slew) or args.ff_slew <= 0:
+        parser.error("FF slew must be finite and positive")
+    return args, ros_args
+
+
+def main(argv=None):
+    args, ros_args = parse_arguments(argv)
+    rclpy.init(args=ros_args)
     node = None
     result = 0
     try:
-        node = WaistNode()
+        node = WaistNode(accel_gain=args.accel_gain, ff_limit=args.ff_limit,
+                         ff_slew=args.ff_slew, accel_can=args.accel_can)
         if sys.stdin.isatty():
             threading.Thread(target=terminal_loop, args=(node,), daemon=True).start()
         rclpy.spin(node)
