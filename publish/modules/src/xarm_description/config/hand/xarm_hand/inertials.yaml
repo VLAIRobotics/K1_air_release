@@ -1,12 +1,12 @@
 hand:
   origin:
     x: 0.0
-    y: 0.0
-    z: 0.04
+    y: 0.002
+    z: 0.03
     roll: 0
     pitch: 0
     yaw: 0
-  mass: 0.3089
+  mass: 0.40
   inertia:
     xx: 0.0002473
     yy: 1.763e-05
