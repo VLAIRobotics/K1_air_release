@@ -25,7 +25,7 @@ bash publish/modules/src/xarm_teleop/start_xarm_teleop.sh \
 
 **运动安全：**脚本有历史默认接口（右 Leader `can0` / Follower `can2`，左 Leader `can1` / Follower `can3`），但默认值不是当前接线检测。2026-10-12 `vlai-Raymond` 记录 `can0` 为右臂＋头部、`can1` 为左臂＋腰部。未确认 Leader、Follower、头腰共用总线及其他运行进程前，不以省略接口参数的方式启动真实硬件。准备急停，先在安全姿态下验收方向、限位和停止。每次只开一个控制进程；Ctrl+C 后核对电机失能。
 
-ROS2 版的 `/robot_go_home` 服务与关节状态话题只在相应节点运行时存在；回零会使电机运动，不属于只读验证。详细节点名称与参数以 `launch/teleop.launch.py` 为准。与 K1Max Recorder 配合时，应按 LeRobot README（数据集采集仅 Pro/Max） 检查本侧 leader/follower 话题、胸相机与可选本侧腕相机，不要求另一侧先启动。
+ROS2 版的 `/robot_go_home` 服务与关节状态话题只在相应节点运行时存在；回零会使电机运动，不属于只读验证。详细节点名称与参数以 `launch/teleop.launch.py` 为准。与 K1Max Recorder 配合时，应按 [LeRobot README](../../../lerobot_collector/README.md) 检查本侧 leader/follower 话题、胸相机与可选本侧腕相机，不要求另一侧先启动。
 
 ## 二次开发接口
 

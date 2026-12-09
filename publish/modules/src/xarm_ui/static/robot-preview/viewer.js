@@ -122,7 +122,7 @@ async function modelFromURDF(xml, scene, fetchAsset) {
       let changed = false;
       for (const [name, joint] of joints) {
         const value = positions[name];
-        if (!joint.mimic && Number.isFinite(value) && Math.abs(joint.value - value) > 1e-5) {
+        if (!joint.mimic && Number.isFinite(value) && Math.abs(joint.value - value) > 1e-3) {
           joint.value = value; changed = true;
         }
       }
@@ -172,8 +172,9 @@ export function mountRobotPreview(container, options = {}) {
   let renderer, controls, observer, robot, pollTimer, statusTimer, visibilityObserver, destroyed = false;
   let animation = null, frameTimer = null, lastFrame = -Infinity, rendering = false, dirty = false;
   let intersecting = true, polling = false;
-  const frameInterval = 1000 / 15;
-  const isVisible = () => !document.hidden && intersecting;
+  let recordingPaused = Boolean(window.xarmRecordingActive);
+  const frameInterval = 1000 / 5;
+  const isVisible = () => !document.hidden && intersecting && !recordingPaused;
   const pending = new Set();
   const title = container.querySelector('[data-model-title]');
   const badges = Object.fromEntries(['left', 'right'].map(side => [side, container.querySelector(`[data-side=${side}]`)]));
@@ -203,6 +204,7 @@ export function mountRobotPreview(container, options = {}) {
   const api = { destroy() {
     destroyed = true; clearTimeout(pollTimer); clearInterval(statusTimer); cancelFrame();
     document.removeEventListener('visibilitychange', handleVisibility);
+    document.removeEventListener('xarm-recording-load', handleRecordingLoad);
     visibilityObserver?.disconnect(); controls?.removeEventListener('change', requestRender);
     pending.forEach(controller => controller.abort()); observer?.disconnect(); controls?.dispose();
     robot?.group.traverse(object => {
@@ -283,6 +285,12 @@ export function mountRobotPreview(container, options = {}) {
     requestRender();
     if (robot && !polling) poll();
   };
+  const handleRecordingLoad = event => {
+    recordingPaused = Boolean(event.detail?.active);
+    message.textContent = recordingPaused ? '录制进程运行中，已暂停模型预览以减少资源占用' : '';
+    handleVisibility();
+  };
+  document.addEventListener('xarm-recording-load', handleRecordingLoad);
   document.addEventListener('visibilitychange', handleVisibility);
   if (typeof IntersectionObserver !== 'undefined') {
     visibilityObserver = new IntersectionObserver(entries => {

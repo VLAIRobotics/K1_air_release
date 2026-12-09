@@ -1,3 +1,5 @@
+import json
+import uuid
 #!/usr/bin/env python3
 """
 XArm 控制 Web UI 后端服务器
@@ -47,10 +49,22 @@ process_lock = threading.Lock()
 teleop_lock = threading.Lock()
 teleop_configs = {}
 teleop_owners = {}
+camera_owners = {}
+shutdown_requested = threading.Event()
+shutdown_lock = threading.Lock()
+shutdown_finished = False
 TELEOP_SIDES = ("left_arm", "right_arm")
 TELEOP_STARTUP_GRACE = 0.2
 TELEOP_TERM_TIMEOUT = 15.0
 TELEOP_KILL_TIMEOUT = 5.0
+recorder_condition = threading.Condition()
+recorder_events = {}
+recorder_owners = {}
+recorder_jobs = {}
+recorder_stats = {}
+RECORDER_READY_TIMEOUT = 25.0
+RECORDER_COMMAND_TIMEOUT = 30.0
+RECORDER_STOP_TIMEOUT = 30.0
 
 
 def _read_process_identity(pid):
@@ -104,10 +118,11 @@ def _teleop_group_state(owner):
 
 def _retire_teleop_owner(name, owner):
     """Caller holds process_lock and has confirmed no live group members."""
-    if teleop_owners.get(name) is owner:
+    registry = teleop_owners if name.startswith('teleop_') else camera_owners
+    if registry.get(name) is owner:
         owner['retired'] = True
         owner['process'].poll()  # Safe to reap only after the entire group exited.
-        teleop_owners.pop(name, None)
+        registry.pop(name, None)
         if active_processes.get(name) is owner['process']:
             active_processes.pop(name, None)
         teleop_configs.pop(name.removeprefix('teleop_'), None)
@@ -115,6 +130,57 @@ def _retire_teleop_owner(name, owner):
 
 def _teleop_has_activity(entry):
     return bool(entry.get('running') or entry.get('pending'))
+
+
+def _wait_recorder_event(name, process, predicate, timeout):
+    deadline = time.monotonic() + timeout
+    with recorder_condition:
+        while True:
+            for event in recorder_events.get(name, []):
+                if predicate(event):
+                    return event
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            if process.poll() is not None:
+                # Give the pipe reader a chance to collect the final acknowledgement.
+                recorder_condition.wait(min(0.2, remaining))
+                return next((event for event in recorder_events.get(name, []) if predicate(event)), None)
+            recorder_condition.wait(min(0.2, remaining))
+
+
+def _stop_recorder(name):
+    with process_lock:
+        process = active_processes.get(name) or recorder_owners.get(name)
+        job = recorder_jobs.get(name)
+        if job and job.get('owner') is process and job['state'] in ('queued', 'saving') and process.poll() is None:
+            return {'success': False, 'pending': True, 'message': '正在保存，请等待完成后停止录制进程'}
+    if process is None:
+        return {"success": False, "message": "此 UI 未跟踪该录制进程；不会终止其他会话"}
+    try:
+        if process.poll() is None:
+            try:
+                process.stdin.write("q\n")
+                process.stdin.flush()
+            except (AttributeError, BrokenPipeError, OSError):
+                # Only signal our recorder, not its encoder process group.
+                process.send_signal(signal.SIGTERM)
+            try:
+                process.wait(timeout=RECORDER_STOP_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                return {"success": False, "pending": True, "pid": process.pid,
+                        "message": "录制器仍在保存/退出；未强制终止，请查看日志"}
+        closed = _wait_recorder_event(name, process, lambda e: e.get("event") == "closed", 1.0)
+        with process_lock:
+            if active_processes.get(name) is process:
+                active_processes.pop(name, None)
+        success = process.returncode == 0 and bool(closed and closed.get("success"))
+        return {"success": success, "exit_code": process.returncode,
+                "message": "录制进程已完成保存并退出" if success else "录制器退出未确认成功，请检查保存/清理日志",
+                "dataset": closed}
+    except Exception as exc:
+        return {"success": False, "message": str(exc)}
+
 
 
 class CameraPreviewManager:
@@ -125,15 +191,20 @@ class CameraPreviewManager:
         self._runtime_lock = threading.RLock()
         self._frames = {name: None for name in CAMERA_PREVIEW_TOPICS}
         self._subscriptions = {}
+        self._viewers = {}
+        self._last_encoded = {}
         self._rclpy = None
         self._node = None
         self._executor_thread = None
+        self._closing = threading.Event()
 
     def _ensure_runtime(self) -> Dict:
         with self._runtime_lock:
             return self._ensure_runtime_unlocked()
 
     def _ensure_runtime_unlocked(self) -> Dict:
+        if shutdown_requested.is_set() or self._closing.is_set():
+            return {"success": False, "message": "网页服务正在退出"}
         if self._node is not None:
             return {"success": True}
         try:
@@ -143,7 +214,9 @@ class CameraPreviewManager:
             from rclpy.node import Node
 
             if not rclpy.ok():
-                rclpy.init(args=None)
+                # Flask owns server signals; embedded ROS must not swallow SIGTERM.
+                from rclpy.signals import SignalHandlerOptions
+                rclpy.init(args=None, signal_handler_options=SignalHandlerOptions.NO)
             self._rclpy = rclpy
             self._node = Node("xarm_ui_preview_node")
             self._executor_thread = threading.Thread(target=self._spin, daemon=True)
@@ -154,7 +227,7 @@ class CameraPreviewManager:
             return {"success": False, "message": str(exc)}
 
     def _spin(self):
-        while self._node is not None and self._rclpy is not None:
+        while self._node is not None and self._rclpy is not None and not self._closing.is_set():
             try:
                 self._rclpy.spin_once(self._node, timeout_sec=0.1)
             except Exception as exc:
@@ -190,10 +263,17 @@ class CameraPreviewManager:
 
     def _make_callback(self, camera_name: str):
         def _callback(msg):
+            with self._lock:
+                now = time.monotonic()
+                if not self._viewers.get(camera_name, 0) or now - self._last_encoded.get(camera_name, float('-inf')) < 0.2:
+                    return
+                self._last_encoded[camera_name] = now
             try:
                 import cv2
                 frame = self._image_to_bgr(msg)
-                ok, encoded = cv2.imencode(".jpg", frame)
+                if frame.shape[1] > 640:
+                    frame = cv2.resize(frame, (640, round(frame.shape[0] * 640 / frame.shape[1])))
+                ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
                 if ok:
                     with self._lock:
                         if camera_name in self._subscriptions:
@@ -238,6 +318,26 @@ class CameraPreviewManager:
                 self._frames[camera_name] = None
             self._subscriptions.clear()
 
+    def close(self):
+        """Stop the embedded executor before destroying its ROS context."""
+        with self._runtime_lock:
+            self._closing.set()
+            self.stop_all()
+            node = self._node
+            thread = self._executor_thread
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+                if thread.is_alive():
+                    logger.error("预览线程尚未退出，未并发销毁 ROS 节点")
+                    return
+            self._node = None
+            if node is not None:
+                node.destroy_node()
+            if self._rclpy is not None:
+                self._rclpy.try_shutdown()
+            self._rclpy = None
+            self._executor_thread = None
+
     def status(self, camera_name: str) -> Dict:
         with self._lock:
             return {
@@ -262,7 +362,7 @@ TELEOP_SCRIPT_DIR = PROJECT_ROOT / "src" / "xarm_teleop" / "script"
 COLLECTOR_DIR = PROJECT_ROOT.parent / "lerobot_collector"
 XARM_CAN_LIBEXEC_DIR = PROJECT_ROOT.parent / "xarm_can" / "package" / "libexec"
 
-RECORD_ARM_SIDES = ("left", "right")
+RECORD_ARM_SIDES = ("left", "right", "dual_arm")
 
 
 def recorder_process_name(arm_side: str) -> str:
@@ -270,12 +370,8 @@ def recorder_process_name(arm_side: str) -> str:
 
 
 def recorder_python() -> Path:
-    configured = os.environ.get("XARM_UI_RECORDER_PYTHON")
-    if configured:
-        return Path(configured).expanduser()
-    conda_python = Path("/opt/miniconda/envs/lerobot/bin/python3")
-    return conda_python if conda_python.is_file() else Path(sys.executable)
-
+    configured = os.environ.get("XARM_UI_RECORDER_PYTHON") or os.environ.get("XARM_COLLECTOR_PYTHON")
+    return Path(configured).expanduser() if configured else Path(sys.executable)
 
 class ProcessManager:
     """管理后台进程"""
@@ -298,8 +394,11 @@ class ProcessManager:
             enable_stdin: 是否启用stdin通信（用于交互式控制）
         """
         with process_lock:
-            if name in teleop_owners:
-                owner = teleop_owners[name]
+            if shutdown_requested.is_set():
+                return {"success": False, "message": "网页服务正在退出，不再启动新进程"}
+            registry = teleop_owners if name.startswith('teleop_') else camera_owners
+            if name in registry:
+                owner = registry[name]
                 if _teleop_group_state(owner)['state'] != 'stopped':
                     return {"success": False, "message": f"进程组 {name} 仍在运行或尚未确认退出"}
                 _retire_teleop_owner(name, owner)
@@ -329,6 +428,12 @@ class ProcessManager:
                 active_processes[name] = process
                 if name in ('teleop_left_arm', 'teleop_right_arm'):
                     teleop_owners[name] = _capture_teleop_owner(process)
+                elif name == 'camera_node':
+                    camera_owners[name] = _capture_teleop_owner(process)
+                if name.startswith("recorder_"):
+                    with recorder_condition:
+                        recorder_events[name] = []
+                        recorder_owners[name] = process
                 logger.info(f"✅ 启动进程: {name}, PID: {process.pid}")
                 
                 # 启动日志监听线程
@@ -354,39 +459,14 @@ class ProcessManager:
         if name in ('teleop_left_arm', 'teleop_right_arm'):
             with teleop_lock:
                 return _stop_owned_teleop(name.removeprefix('teleop_'))
-        fallback_patterns = {
-            'camera_node': r'multi_realsense|realsense2_camera|ros2 launch multi_realsense',
-            'teleop_right_arm': r'unilateral_control.*right_arm|launch_unilateral.*right_arm',
-            'teleop_left_arm': r'unilateral_control.*left_arm|launch_unilateral.*left_arm',
-            'recorder_right_arm': r'xarm_ros2_record.py.*--arm-side right',
-            'recorder_left_arm': r'xarm_ros2_record.py.*--arm-side left',
-        }
-
+        if name.startswith("recorder_"):
+            return _stop_recorder(name)
+        if name == 'camera_node':
+            return _stop_owned_group('camera_node', camera_owners)
         with process_lock:
             if name not in active_processes or active_processes[name].poll() is not None:
-                # 从 active_processes 清理残留
-                if name in active_processes:
-                    del active_processes[name]
-                # 尝试 pgrep 兜底
-                pattern = fallback_patterns.get(name)
-                if pattern:
-                    try:
-                        result = subprocess.run(
-                            ['pgrep', '-f', pattern],
-                            capture_output=True, text=True, timeout=2
-                        )
-                        pids = [int(p) for p in result.stdout.strip().split('\n') if p.strip().isdigit()]
-                        if pids:
-                            for pid in pids:
-                                try:
-                                    os.killpg(os.getpgid(pid), signal.SIGTERM)
-                                except ProcessLookupError:
-                                    os.kill(pid, signal.SIGTERM)
-                            logger.info(f"✅ 通过 pgrep 停止进程: {name} (pids: {pids})")
-                            return {"success": True, "message": f"进程 {name} 已停止"}
-                    except Exception as e:
-                        logger.error(f"pgrep fallback 失败: {e}")
-                return {"success": False, "message": f"进程 {name} 不存在"}
+                active_processes.pop(name, None)
+                return {"success": False, "message": f"此 UI 没有运行中的进程 {name}"}
 
             process = active_processes[name]
             try:
@@ -414,7 +494,7 @@ class ProcessManager:
         with process_lock:
             status = {}
             for name, process in list(active_processes.items()):
-                owner = teleop_owners.get(name)
+                owner = teleop_owners.get(name) or camera_owners.get(name)
                 if owner is not None:
                     group = _teleop_group_state(owner)
                     status[name] = {'running': group['state'] == 'running',
@@ -496,6 +576,30 @@ class ProcessManager:
                 for line in iter(stream.readline, ''):
                     if line:
                         msg = line.strip()
+                        if name.startswith('recorder_') and msg.startswith('XARM_RECORDER_EVENT '):
+                            try:
+                                event = json.loads(msg[len('XARM_RECORDER_EVENT '):])
+                                with recorder_condition:
+                                    if recorder_owners.get(name) is process:
+                                        if event.get('event') == 'stats':
+                                            recorder_stats[name] = {**event, 'received_at': time.monotonic()}
+                                        job = recorder_jobs.get(name)
+                                        if job and job.get('owner') is process and event.get('request_id') == job['request_id']:
+                                            if event.get('event') == 'save_progress':
+                                                recorder_jobs[name] = {**job, 'state': 'saving', 'message': event.get('message', '正在保存')}
+                                            elif event.get('event') == 'command':
+                                                recorder_jobs[name] = {**job,
+                                                    'state': 'completed' if event.get('success') else 'failed',
+                                                    'message': event.get('message', ''), 'result': event,
+                                                    'finished_at': time.monotonic()}
+                                        recorder_events.setdefault(name, []).append(event)
+                                        recorder_events[name] = recorder_events[name][-100:]
+                                        recorder_condition.notify_all()
+                            except (ValueError, TypeError):
+                                logger.warning("Invalid recorder event: %s", msg)
+
+                        if name.startswith('recorder_') and msg.startswith('XARM_RECORDER_EVENT '):
+                            continue
                         socketio.emit('process_log', {
                             'process': name,
                             'type': _classify(msg, stream_type),
@@ -602,11 +706,14 @@ def _signal_owned_teleop(owner, sig):
 
 
 def _stop_owned_teleop(side):
-    name = 'teleop_' + side
+    return _stop_owned_group('teleop_' + side, teleop_owners)
+
+
+def _stop_owned_group(name, registry):
     with process_lock:
-        owner = teleop_owners.get(name)
+        owner = registry.get(name)
     if owner is None:
-        return {'success': False, 'message': '此 UI 未跟踪该臂进程组，不会终止其他会话'}
+        return {'success': False, 'message': '此 UI 未跟踪该进程组，不会终止其他会话'}
     # Never wait/reap only the bash parent: its child may still control motors.
     try:
         state = _teleop_group_state(owner)
@@ -1016,17 +1123,6 @@ def stop_cameras():
     preview_manager.stop_all()
     result = ProcessManager.stop_process('camera_node')
     
-    # 额外清理：防止 ros2 launch 派生进程残留
-    try:
-        subprocess.run(
-            ['pkill', '-9', '-f', 'multi_realsense|realsense2_camera|single_camera.launch.py|multi_cameras.launch.py'],
-            capture_output=True,
-            timeout=5
-        )
-        logger.info("已清理所有 multi_realsense / realsense2_camera 进程")
-    except Exception as e:
-        logger.warning(f"清理相机进程时出错: {e}")
-    
     return jsonify(result)
 
 
@@ -1055,16 +1151,17 @@ def camera_preview_stream():
         return jsonify({"success": False, "message": "未知相机"}), 404
 
     def generate():
-        while True:
-            payload = preview_manager.frame(camera_name)
-            if payload is None:
-                time.sleep(0.05)
-                continue
-            yield (
-                b"--frame\r\n"
-                b"Content-Type: image/jpeg\r\n\r\n" + payload + b"\r\n"
-            )
-            time.sleep(0.03)
+        with preview_manager._lock:
+            preview_manager._viewers[camera_name] = preview_manager._viewers.get(camera_name, 0) + 1
+        try:
+            while True:
+                payload = preview_manager.frame(camera_name)
+                if payload is not None:
+                    yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + payload + b"\r\n"
+                time.sleep(0.2)
+        finally:
+            with preview_manager._lock:
+                preview_manager._viewers[camera_name] = max(0, preview_manager._viewers.get(camera_name, 1) - 1)
 
     return Response(
         generate(),
@@ -1090,14 +1187,14 @@ def require_installed_product_module():
 
 @app.route('/api/record/start', methods=['POST'])
 def start_recording():
-    """启动当前 K1Max 单臂 8D Recorder；Recorder 只订阅 ROS。"""
+    """启动 K1 单臂 8D / 双臂 16D Recorder；Recorder 只订阅 ROS。"""
     data = request.get_json(silent=True) or {}
     if not isinstance(data, dict):
         return jsonify({"success": False, "message": "录制配置必须是 JSON 对象"}), 400
 
     arm_side = data.get('arm_side')
     if arm_side not in RECORD_ARM_SIDES:
-        return jsonify({"success": False, "message": "arm_side 必须为 left 或 right"}), 400
+        return jsonify({"success": False, "message": "arm_side 必须为 left、right 或 dual_arm"}), 400
     repo_id = str(data.get('repo_id') or f'local/k1_{arm_side}_arm').strip()
     task = str(data.get('task') or f'K1 {arm_side} arm').strip()
     fps = data.get('fps', 30)
@@ -1143,9 +1240,25 @@ def start_recording():
         '--arm-side', arm_side, '--repo-id', repo_id, '--root', str(root_path),
         '--fps', str(fps), '--task', task,
     ]
+    image_qos = data.get('image_qos', 'auto')
+    if image_qos not in ('auto', 'reliable', 'best_effort'):
+        return jsonify(success=False, message='未知图像 QoS'), 400
+    command += ['--image-qos', image_qos]
+    for key, flag in [('image_writer_threads', '--image-writer-threads'), ('encoder_threads', '--encoder-threads')]:
+        default_writers = 6 if arm_side == 'dual_arm' and use_wrist_camera else 4
+        value = data.get(key, default_writers if key == 'image_writer_threads' else 2)
+        if type(value) is not int or not 1 <= value <= 16:
+            return jsonify(success=False, message='写入和编码线程数必须为 1～16'), 400
+        command += [flag, str(value)]
+    vcodec = data.get('vcodec', 'libsvtav1')
+    if vcodec not in ('libsvtav1', 'h264'):
+        return jsonify(success=False, message='未知视频编码格式'), 400
+    command += ['--vcodec', vcodec]
     if use_wrist_camera:
         command.append('--use-wrist-camera')
 
+    with recorder_condition:
+        recorder_stats.pop(recorder_process_name(arm_side), None)
     result = ProcessManager.start_process(
         name=recorder_process_name(arm_side),
         command=command,
@@ -1153,6 +1266,12 @@ def start_recording():
         enable_stdin=True,
     )
     if result.get('success'):
+        name = recorder_process_name(arm_side)
+        with process_lock: process = active_processes.get(name)
+        ready = _wait_recorder_event(name, process, lambda e: e.get('event') == 'ready', RECORDER_READY_TIMEOUT)
+        if not ready:
+            return jsonify({'success': False, 'pending': process.poll() is None, 'root': str(root_path),
+                            'message': 'Recorder ready 尚未确认，请查看日志'}), 202 if process.poll() is None else 500
         result['root'] = str(root_path)
         result['message'] = f"录制进程已启动，等待 Recorder ready；数据目录: {root_path}"
     return jsonify(result)
@@ -1160,100 +1279,79 @@ def start_recording():
 
 @app.route('/api/record/stop', methods=['POST'])
 def stop_recording():
-    """发送 q 正常结束 Recorder；未保存的 buffer 会被丢弃。"""
+    """Finalize saved episodes; K1's explicit discard-on-stop contract is preserved."""
     data = request.get_json(silent=True) or {}
     arm_side = data.get('arm_side') if isinstance(data, dict) else None
     if arm_side not in RECORD_ARM_SIDES:
-        return jsonify({"success": False, "message": "arm_side 必须为 left 或 right"}), 400
-    process_name = recorder_process_name(arm_side)
+        return jsonify({'success': False, 'message': 'arm_side 必须为 left、right 或 dual_arm'}), 400
+    result = _stop_recorder(recorder_process_name(arm_side))
+    if result.get('success'): result['message'] = '已保存 episode 已落盘；未保存 buffer 按 K1 规则丢弃'
+    return jsonify(result)
+
+@app.route('/api/record/status', methods=['GET'])
+def recording_status():
+    side = request.args.get('arm_side')
+    if side not in RECORD_ARM_SIDES:
+        return jsonify(success=False, message='arm_side 必须为 left、right 或 dual_arm'), 400
+    name = recorder_process_name(side)
     with process_lock:
-        process = active_processes.get(process_name)
-        if process is None or process.poll() is not None or process.stdin is None:
-            return jsonify({"success": False, "message": "Web 未持有该 Recorder；请检查进程，勿强制结束未保存数据"})
-        try:
-            process.stdin.write('q\n')
-            process.stdin.flush()
-        except OSError as exc:
-            return jsonify({"success": False, "message": f"无法向 Recorder 发送退出命令: {exc}"})
-    try:
-        exit_code = process.wait(timeout=30)
-    except subprocess.TimeoutExpired:
-        return jsonify({"success": False, "message": "已发送 q，Recorder 仍在收尾；请等待日志，不要重复启动"})
-    with process_lock:
-        if active_processes.get(process_name) is process:
-            del active_processes[process_name]
-    return jsonify({
-        "success": exit_code == 0,
-        "message": f"Recorder 已退出（exit={exit_code}）；未保存的 buffer 已丢弃",
-    })
+        process = active_processes.get(name) or recorder_owners.get(name)
+        job = recorder_jobs.get(name)
+        if job and job.get('owner') is process:
+            if job['state'] in ('queued', 'saving') and process.poll() is not None:
+                job.update(state='failed', message='录制进程意外退出，请保留数据并检查日志')
+            public_job = {k: v for k, v in job.items() if k != 'owner'}
+            public_job['elapsed_s'] = round((job.get('finished_at') or time.monotonic()) - job['started_at'], 1)
+        else:
+            public_job = None
+        with recorder_condition:
+            stats = dict(recorder_stats.get(name, {}))
+        if stats:
+            stats['age_s'] = round(time.monotonic() - stats.pop('received_at'), 1)
+        return jsonify(success=True, job=public_job, stats=stats)
 
 
 @app.route('/api/record/control', methods=['POST'])
 def control_recording():
-    """控制数据录制的episode操作
-    
-    支持的命令:
-        - 'r': 开始/暂停录制当前 episode
-        - 's': 保存当前 episode
-        - 'd': 丢弃当前未保存内容
-    """
+    """Wait for the recorder's result, not merely a successful stdin write."""
     data = request.get_json(silent=True) or {}
-    arm_side = data.get('arm_side') if isinstance(data, dict) else None
-    command = data.get('command', '') if isinstance(data, dict) else ''
-    if arm_side not in RECORD_ARM_SIDES:
-        return jsonify({"success": False, "message": "arm_side 必须为 left 或 right"}), 400
-    process_name = recorder_process_name(arm_side)
-    
-    # 验证命令
-    valid_commands = ['r', 's', 'd']
-    if command not in valid_commands:
-        return jsonify({
-            'success': False,
-            'message': f'Invalid command. Must be one of: {valid_commands}'
-        })
-    
-    # 检查进程是否运行（使用全局active_processes）
+    command = data.get('command', '')
+    if command not in ('r', 's', 'd'):
+        return jsonify({'success': False, 'message': 'Invalid recording command'}), 400
+    if data.get('arm_side') not in RECORD_ARM_SIDES:
+        return jsonify({'success': False, 'message': 'arm_side 必须为 left、right 或 dual_arm'}), 400
+    name = recorder_process_name(data['arm_side'])
+    request_id = uuid.uuid4().hex
     with process_lock:
-        if process_name not in active_processes:
-            return jsonify({
-                'success': False,
-                'message': 'Recording process is not running'
-            })
-        
-        process = active_processes[process_name]
-        
-        # 检查进程是否还活着
-        if process.poll() is not None:
-            return jsonify({
-                'success': False,
-                'message': 'Recording process has stopped'
-            })
-        
+        process = active_processes.get(name)
+        if process is None or process.poll() is not None:
+            return jsonify({'success': False, 'message': 'Recording process is not running'}), 409
+        job = recorder_jobs.get(name)
+        if job and job.get('owner') is process and job['state'] in ('queued', 'saving'):
+            return jsonify({'success': False, 'pending': True, 'message': '正在保存，请勿重复操作',
+                            'request_id': job['request_id']}), 409
+        if command == 's':
+            recorder_jobs[name] = {'request_id': request_id, 'state': 'queued', 'owner': process,
+                                   'started_at': time.monotonic(), 'message': '保存任务已提交，等待录制器处理'}
         try:
-            # 向进程的stdin发送命令
-            if process.stdin is None:
-                return jsonify({
-                    'success': False,
-                    'message': 'Recording process stdin is not available'
-                })
-            process.stdin.write(f'{command}\n')
+            process.stdin.write(json.dumps({'command': command, 'request_id': request_id}) + '\n')
             process.stdin.flush()
-            
-            command_desc = {
-                'r': '切换开始/暂停 episode',
-                's': '保存 episode（以 Recorder 日志确认为准）',
-                'd': '丢弃未保存内容',
-            }
-            
-            return jsonify({
-                'success': True,
-                'message': f'Command sent: {command_desc.get(command, command)}'
-            })
-        except Exception as e:
-            return jsonify({
-                'success': False,
-                'message': f'Failed to send command: {str(e)}'
-            })
+        except (AttributeError, BrokenPipeError, OSError) as exc:
+            if command == 's':
+                recorder_jobs[name].update(state='failed', message=str(exc))
+            return jsonify({'success': False, 'message': str(exc)}), 500
+    if command == 's':
+        return jsonify({'success': True, 'pending': True, 'request_id': request_id,
+                        'message': '保存任务已提交，可查看进度；完成前请勿停止进程'}), 202
+    event = _wait_recorder_event(name, process,
+                                lambda e: e.get('event') == 'command' and e.get('request_id') == request_id,
+                                RECORDER_COMMAND_TIMEOUT)
+    if event is None:
+        running = process.poll() is None
+        return jsonify({'success': False, 'pending': running, 'request_id': request_id,
+                        'message': '命令尚未确认完成；不要强制停止，请查看录制器日志' if running else '录制器已退出，命令未确认完成',
+                        'exit_code': process.returncode}), 202 if running else 500
+    return jsonify(event), 200 if event.get('success') else 422
 
 
 @app.route('/api/ros/topics', methods=['GET'])
@@ -1320,6 +1418,71 @@ def handle_status_request():
     emit('status_update', status)
 
 
+def shutdown_owned_processes():
+    """Drain only this server's processes; never adopt name-matched strangers."""
+    global shutdown_finished
+    shutdown_requested.set()
+    with shutdown_lock:
+        if shutdown_finished:
+            return
+        # Stop motion first, independently of a potentially slow dataset save.
+        for side in TELEOP_SIDES:
+            with process_lock:
+                tracked = ('teleop_' + side) in teleop_owners
+            if tracked:
+                result = _stop_owned_teleop(side)
+                logger.info("退出遥操作 %s: %s", side, result)
+        with process_lock:
+            recorders = list(recorder_owners.items())
+        for name, process in recorders:
+            notified = False
+            while process.poll() is None:
+                with recorder_condition:
+                    job = recorder_jobs.get(name)
+                    saving = bool(job and job.get('owner') is process and job['state'] in ('queued', 'saving'))
+                if not saving:
+                    break
+                if not notified:
+                    logger.info("等待 %s 保存完成后退出；不会强制终止编码", name)
+                    notified = True
+                with recorder_condition:
+                    recorder_condition.wait(timeout=0.2)
+            while True:
+                result = _stop_recorder(name)
+                if not result.get('pending'):
+                    break
+                # q is queued behind cleanup; keep the parent alive to retain ownership.
+                with recorder_condition:
+                    recorder_condition.wait(timeout=0.2)
+            logger.info("退出录制 %s: %s", name, result)
+        with process_lock:
+            has_camera = 'camera_node' in camera_owners
+        if has_camera:
+            logger.info("退出相机: %s", _stop_owned_group('camera_node', camera_owners))
+        preview_manager.close()
+        shutdown_finished = True
+
+
+def run_server(host, port):
+    """The standalone UI owns terminal/termination signals and child cleanup."""
+    previous = {}
+    def terminate(signum, frame):
+        if shutdown_requested.is_set():
+            return  # Repeated Ctrl+C must not interrupt an in-progress save.
+        shutdown_requested.set()
+        raise SystemExit(0)
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        previous[sig] = signal.signal(sig, terminate)
+    try:
+        socketio.run(app, host=host, port=port, debug=False, use_reloader=False, allow_unsafe_werkzeug=True)
+    finally:
+        try:
+            shutdown_owned_processes()
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+
+
 # ==================== 主程序 ====================
 
 if __name__ == '__main__':
@@ -1331,5 +1494,5 @@ if __name__ == '__main__':
     port = int(os.environ.get("XARM_UI_PORT", "5000"))
     logger.info(f"🌐 访问地址: http://localhost:{port}")
     
-    # 启动服务器
-    socketio.run(app, host=host, port=port, debug=False, use_reloader=False, allow_unsafe_werkzeug=True)
+    # Standalone service exit also stops the child sessions it created.
+    run_server(host, port)

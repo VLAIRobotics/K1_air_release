@@ -64,6 +64,8 @@ bash src/xarm_ros2/start_xarm_ros2.sh \
 
 ### 单臂基础控制
 
+RViz 只显示所选侧手臂和夹爪。安装坐标系保留供 TF 和控制使用。
+
 ```bash
 bash src/xarm_ros2/start_xarm_ros2.sh \
   mode:=single scene:=control hardware:=fake controller:=trajectory \

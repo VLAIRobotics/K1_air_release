@@ -143,7 +143,7 @@ xarm_ui/
 
 ## K1 Pro/Max 单臂 8D 采集
 
-Web 录制按钮调用 LeRobot 模块（数据集采集仅 Pro/Max）的 `publish/lerobot_collector/xarm_ros2_record.py`，左右臂各自采集 7 关节＋1 夹爪。Recorder 只订阅 ROS，不打开 CAN、使能电机或发送运动命令；Web 也不会代替你启动 leader/follower 话题。实机采集前应先确认本侧四个机械臂话题、胸部相机话题均在持续发布；勾选腕相机时还需本侧腕部图像话题。
+Web 录制按钮调用 [LeRobot 模块](../../../lerobot_collector/README.md)的 `publish/lerobot_collector/xarm_ros2_record.py`，左右臂各自采集 7 关节＋1 夹爪。Recorder 只订阅 ROS，不打开 CAN、使能电机或发送运动命令；Web 也不会代替你启动 leader/follower 话题。实机采集前应先确认本侧四个机械臂话题、胸部相机话题均在持续发布；勾选腕相机时还需本侧腕部图像话题。
 
 在“数据采集”页选 `left` 或 `right`，设置 repo-id、任务、FPS（1～120）以及是否使用本侧腕相机。保存路径可以留空：后端会在 `XARM_UI_DATASET_BASE`（默认 `~/lerobot_datasets`）下生成不会覆盖旧数据的新目录，并在日志中显示；手工填写时必须是**不存在的绝对路径**。实际保存目录由运行环境的 HOME 或 XARM_UI_DATASET_BASE 决定；在当前 work 容器中需要与主机共享时请选择 /root/work 下的新目录。
 

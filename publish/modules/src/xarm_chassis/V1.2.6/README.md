@@ -2,7 +2,7 @@
 
 此目录是 K1 全向轮底盘的当前上位机实现。它继承了 L1 V1.2.5 的白色遥控器动作 trigger、公共机械臂播放器与 systemd 安装方式，但**没有沿用差速轮遥测和速度换算**：K1 使用 `0x510`～`0x517` 八帧 V3 遥测、只接收的 ROS listener，以及独立的全向轮 SI 速度 CLI。L1 的 `/chassis/cmd` 和终端菜单由本目录的 K1 兼容控制器提供，不能直接运行旧版差速控制脚本。机械臂动作、底盘遥测和底盘速度发送是三个不同入口。
 
-以下相对路径均从 SDK 根目录执行。Air 提供底盘控制和状态发布；数据集采集仅 Pro/Max 提供。
+以下相对路径均从仓库根目录执行。K1 LeRobot 字段和 Recorder 命令见[采集模块 README](../../../../lerobot_collector/README.md)，整机验收顺序见其 [TESTING.md](../../../../lerobot_collector/TESTING.md)。
 
 ## 程序、CAN 与并行边界
 
@@ -15,7 +15,7 @@
 | `chassis_system/can_listener_trigger.sh` | 白色遥控器机械臂动作触发 | 读取 `can2/0x051`，由公共播放器向机械臂 CAN 发动作 |
 | `chassis_system/setup_autostart.sh` | 安装 CAN 配置及 trigger 服务 | 安装时会立即启用服务 |
 
-触发器当前默认值按 2026-10-12 `vlai-Raymond` 实测接线设为底盘 `can2`、左臂 `can1`、右臂 `can0`；这**不是**自动识别，换机器仍须逐项核实。头部电机与右臂共用 `can0`，腰部电机与左臂共用 `can1`，但控制 ID 不同。动作播放器只控制各臂 `0x01`～`0x08`，按总线+电机组持有互斥锁；它不会独占整条 CAN。与头腰节点的同时运行仍需独立实机验收；未核实接线、其他发送进程及急停前，**不要启动 trigger、安装自启动或播放动作**。同一时刻只允许一个 trigger 和一个底盘 `0x050` sender；纯接收 listener 可与唯一的底盘发送程序并行。CAN 重新配置会中断已打开的 socket。
+触发器当前默认值按 2026-10-12 `vlai-Raymond` 实测接线设为底盘 `can2`、左臂 `can1`、右臂 `can0`；这**不是**自动识别，换机器仍须逐项核实。头部电机与右臂共用 `can0`，腰部电机与左臂共用 `can1`，但控制 ID 不同。动作播放器只控制各臂 `0x01`～`0x08`，按总线+电机组持有互斥锁；它不会独占整条 CAN。与头腰节点的同时运行仍需独立实机验收；未核实接线、其他发送进程及急停前，**不要启动 trigger、安装自启动或播放动作**。同一时刻只允许一个 trigger 和一个底盘 `0x050` sender；纯接收 listener 与 Recorder 可并行。CAN 重新配置会中断已打开的 socket。
 
 `xarm-can-listener.service` 名称容易误解：它运行的是白色遥控器机械臂 trigger，**不是** Python telemetry listener。做只读采集前先停止并确认状态：
 
@@ -32,7 +32,7 @@ ip -details link show can2
 配套的坐标修正版 STM32 固件统一使用：车体 X 向前、Y 向左、Yaw 从车顶俯视逆时针
 （左转）为正。`0x510` 的位置使用与启动时车体坐标系对齐、之后不随车体转动的固定
 坐标系；`0x512` 实际速度和 `0x516` 最终目标速度使用车体坐标系。Yaw 的原有正方向不变。
-上位机解析、ROS 发布均直接使用下位机值，不额外取反，也不重新积分位置。
+上位机解析、ROS 发布和 LeRobot 采集均直接使用下位机值，不额外取反，也不重新积分位置。
 
 兼容控制接口 `0x050` 的横移 raw 仍为向右正，因此下面的 SI CLI 在发送边界对 Y 取反
 一次。原遥控器混控和电机方向不变。该 CLI 须与坐标修正版固件配套部署；报文布局、
@@ -72,7 +72,7 @@ python -B -u \
   publish/modules/src/xarm_chassis/V1.2.6/chassis_system/chassis_listener.py
 ```
 
-启动后以 `ros2 topic hz /chassis/telemetry_v3`、`ros2 topic echo --once /chassis/state` 和 `/chassis/target_velocity` 核对数据；查看连续 yaw、各轮速度与 flags 时，以 telemetry layout label 为准，不仅依赖数组下标。PlotJuggler 可订阅这些 ROS 话题作趋势检查。
+启动后以 `ros2 topic hz /chassis/telemetry_v3`、`ros2 topic echo --once /chassis/state` 和 `/chassis/target_velocity` 核对数据；查看连续 yaw、各轮速度与 flags 时，以 telemetry layout label 为准，不仅依赖数组下标。PlotJuggler 可订阅这些 ROS 话题作趋势检查。Recorder 的独立启动和 6D/3D Dataset 语义见采集模块 README。
 
 ## 独立速度 CLI：`can2/0x050`
 
@@ -113,7 +113,7 @@ python -B \
   --vy -0.10 --duration 1 --dry-run
 ```
 
-实车发送须另行授权，先被动抓包、核实唯一 sender/AUTO/急停，再做零帧和低幅度方向验收。下位机可能对直行施加航向保持修正，`0x516` 才是最终物理 target；不能用输入请求反推车辆一定移动了相同距离。不要与兼容控制器 `chassis_control.py`、旧版发送程序、其他 CLI 或 `cansend` 并行发送。
+实车发送须另行授权，先被动抓包、核实唯一 sender/AUTO/急停，再做零帧和低幅度方向验收。下位机可能对直行施加航向保持修正，`0x516` 才是最终物理 target；不能用输入请求反推车辆一定移动了相同距离。不要与旧 `chassis_control.py`、V1.2.5 listener、其他 CLI 或 `cansend` 并行发送。
 
 ## 兼容 ROS 与终端控制
 
@@ -134,11 +134,10 @@ python -B \
 平移同样支持运行中发送 `speed_N` 改速，用 `stop` 停止；立柱状态不受影响。
 兼容 CAN 横移指令仍为右正，故左移发负值，与 SI CLI 的发送方向一致。新增入口不修改固件或遥测，实机方向仍需低速验收。
 
-在 Ubuntu 22.04／ROS 2 Humble 环境中，使用能导入 `rclpy` 的 Python。从 SDK 根目录执行；首次在该 Python 环境安装 `python-can` 后启动：
+在已装有 `rclpy` 和 `python-can` 的 Ubuntu 22.04／ROS 2 Humble 环境、从仓库根目录启动：
 
 ```bash
 source /opt/ros/humble/setup.bash
-python3 -m pip install python-can
 python3 -B -u publish/modules/src/xarm_chassis/V1.2.6/chassis_system/chassis_control.py
 ```
 
@@ -148,7 +147,6 @@ python3 -B -u publish/modules/src/xarm_chassis/V1.2.6/chassis_system/chassis_con
 timeout 5s ros2 topic pub --once /chassis/cmd std_msgs/msg/String '{data: stop}'
 timeout 5s ros2 topic pub --once /chassis/cmd std_msgs/msg/String '{data: speed_120}'
 ```
-
 
 ## 白色遥控器机械臂动作与自启动
 
@@ -174,3 +172,14 @@ bash publish/modules/src/xarm_action/action/build_ramp_action_player.sh
 再按现场审批手动运行 `bash publish/modules/src/xarm_chassis/V1.2.6/chassis_system/can_listener_trigger.sh`；正常退出用 Ctrl+C。脚本只清理由自身启动的播放器与 `candump`，不终止其他终端的进程。
 
 `setup_autostart.sh` 以 root 运行，会覆盖系统唯一的 `xarm-can-setup.service` 和 `xarm-can-listener.service`、enable 并立即 start；unit 固定 `User=vlai`，trigger 路径取当前版本目录。**接线映射、服务账户、动作日志和急停均审核前不要运行安装器。**安装后 `xarm-can-listener.service` 仍仅代表动作 trigger；停止它不会停止 Python telemetry listener。
+
+## 离线检查
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python -B \
+  publish/modules/src/xarm_chassis/V1.2.6/chassis_system/test_chassis_telemetry_v3.py
+PYTHONDONTWRITEBYTECODE=1 python -B \
+  publish/modules/src/xarm_chassis/V1.2.6/chassis_system/test_chassis_omni_velocity_command.py
+```
+
+离线测试不代替 CAN 帧类型、八帧频率/顺序、ROS 状态或实车停止行为验收。

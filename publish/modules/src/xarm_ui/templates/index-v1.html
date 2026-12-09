@@ -1704,7 +1704,7 @@
               </div>
               <div class="form-group" style="margin-bottom: 0">
                 <label>机械臂</label>
-                <select v-model="record.armSide">
+                <select v-model="record.armSide" :disabled="isSaveBusy">
                   <option value="right">右臂 (Right Arm)</option>
                   <option value="left">左臂 (Left Arm)</option>
                   <option value="dual_arm">双臂 (Dual Arm)</option>
@@ -1720,7 +1720,7 @@
               </div>
               <div class="form-group checkbox-group" style="margin-bottom: 0; align-self: end; padding-bottom: 12px;">
                 <input type="checkbox" id="use-wrist" v-model="record.useWristCamera" />
-                <label for="use-wrist">使用手腕相机</label>
+                <label for="use-wrist">{{ record.armSide === "dual_arm" ? "使用左右腕部相机（含胸部共3路）" : "使用所选侧腕部相机（含胸部共2路）" }}</label>
               </div>
             </div>
 
@@ -1737,7 +1737,7 @@
               <button
                 class="btn btn-danger"
                 @click="stopRecording"
-                :disabled="!isRecording">
+                :disabled="!isRecording || isSaveBusy">
                 <svg class="icon">
                   <use href="#i-stop"></use>
                 </svg>
@@ -1745,14 +1745,48 @@
               </button>
             </div>
 
+            <details style="margin: 12px 0">
+              <summary>采集性能设置（启动录制进程前配置）</summary>
+              <label>图像可靠性
+                <select v-model="record.imageQos" :disabled="isRecording">
+                  <option value="auto">自动匹配发布端（推荐）</option>
+                  <option value="reliable">Reliable：可靠传输</option>
+                  <option value="best_effort">Best Effort：允许丢帧</option>
+                </select>
+              </label>
+              <label>图片写入线程 <input type="number" min="1" max="16" v-model.number="record.imageWriterThreads" :placeholder="record.armSide === 'dual_arm' && record.useWristCamera ? '自动：6' : '自动：4'" :disabled="isRecording" /></label>
+              <label>视频编码线程 <input type="number" min="1" max="16" v-model.number="record.encoderThreads" :disabled="isRecording" /></label>
+              <label>视频格式
+                <select v-model="record.vcodec" :disabled="isRecording">
+                  <option value="libsvtav1">AV1（默认）</option>
+                  <option value="h264">H.264</option>
+                </select>
+              </label>
+              <p>这些设置仅影响采集接收和文件处理，不改变机械臂控制频率。仅在数据集消费端支持时更换视频格式。</p>
+            </details>
             <!-- Episode控制 -->
             <div v-if="isRecording" class="episode-panel">
               <h3>Episode 控制（不驱动机械臂）</h3>
+              <div style="margin: 8px 0; line-height: 1.7" role="status" aria-live="polite">
+                <template v-if="recordingStatus.stats?.age_s <= 3">
+                  有效帧率：{{ recordingStatus.stats.effective_fps }} FPS ·
+                  累计采集：{{ recordingStatus.stats.frames }} 帧 · 跳过：{{ recordingStatus.stats.skipped }} 帧
+                  · 待写图片：{{ recordingStatus.stats.writer_pending ?? "保存中" }}
+                  · 磁盘剩余：{{ recordingStatus.stats.free_disk_gb ?? "—" }} GiB
+                  <div v-if="recordingStatus.stats.missing?.length">等待输入：{{ recordingStatus.stats.missing.join('、') }}</div>
+                </template>
+                <div v-else>等待采集状态；启动进程不代表输入数据已就绪。</div>
+                <div v-if="recordingStatus.job">
+                  保存状态：{{ recordingStatus.job.message }} · 已耗时 {{ recordingStatus.job.elapsed_s }} 秒
+                </div>
+                <div v-if="isSaveBusy">正在后台保存，完成前不能开始、丢弃或停止进程，请勿重复点击。</div>
+                <div v-if="recordingStatus.stats?.save_failed">保存失败，请保留数据目录，检查日志后重新启动录制进程。</div>
+              </div>
               <div class="button-row button-row-fluid">
                 <button
                   class="btn btn-success"
                   @click="controlRecording('r')"
-                  :disabled="episodeControlBusy">
+                  :disabled="episodeControlBusy || isSaveBusy">
                   <svg class="icon">
                     <use href="#i-play"></use>
                   </svg>
@@ -1761,7 +1795,7 @@
                 <button
                   class="btn btn-warning"
                   @click="controlRecording('d')"
-                  :disabled="episodeControlBusy">
+                  :disabled="episodeControlBusy || isSaveBusy">
                   <svg class="icon">
                     <use
                       :href="episodeControlBusy ? '#i-refresh' : '#i-stop'"></use>
@@ -1773,7 +1807,7 @@
                 <button
                   class="btn btn-info"
                   @click="controlRecording('s')"
-                  :disabled="episodeControlBusy">
+                  :disabled="episodeControlBusy || isSaveBusy">
                   <svg class="icon">
                     <use
                       :href="episodeControlBusy ? '#i-refresh' : '#i-save'"></use>
@@ -1890,6 +1924,10 @@
                 armSide: "right",
                 task: "",
                 fps: 30,
+                imageQos: "auto",
+                imageWriterThreads: null,
+                encoderThreads: 2,
+                vcodec: "libsvtav1",
                 useWristCamera: false,
               },
 
@@ -1920,11 +1958,20 @@
               activeModule: "control",
               alertMessage: "",
               alertType: "success",
+              recordingStatus: {},
+              statusRequestBusy: false,
+              lastSaveNotice: "",
               episodeControlBusy: false, // Episode控制是否正在处理中
             };
           },
 
           computed: {
+            isSaveBusy() {
+              return ["queued", "saving"].includes(this.recordingStatus.job?.state);
+            },
+            previewRecordingActive() {
+              return Object.entries(this.processes).some(([name, state]) => name.startsWith("recorder_") && state.running);
+            },
             chestCameras() {
               return this.detectedCameras.filter((cam) =>
                 /D435/i.test(cam.name),
@@ -1974,6 +2021,15 @@
           },
 
           watch: {
+            previewRecordingActive(active) {
+              window.xarmRecordingActive = active;
+              document.dispatchEvent(new CustomEvent("xarm-recording-load", {detail: {active}}));
+              if (active) this.clearCameraPreview();
+            },
+            "record.armSide"() {
+              this.recordingStatus = {};
+              this.refreshRecordingStatus();
+            },
             "camera.serialLeft"(value) {
               if (value && value === this.camera.serialRight) {
                 this.camera.serialLeft = "";
@@ -1995,12 +2051,40 @@
             this.refreshStatus();
 
             // 定期刷新状态
-            setInterval(() => {
+            this._statusTimer = setInterval(() => {
               this.refreshStatus();
-            }, 3000);
+              this.refreshRecordingStatus();
+            }, 2000);
+            this._visibilityHandler = () => { if (document.hidden) this.clearCameraPreview(); };
+            document.addEventListener("visibilitychange", this._visibilityHandler);
           },
 
+          beforeUnmount() {
+            clearInterval(this._statusTimer);
+            clearTimeout(this._logTimer);
+            document.removeEventListener("visibilitychange", this._visibilityHandler);
+            this.socket?.disconnect();
+          },
           methods: {
+            async refreshRecordingStatus() {
+              if (!this.uiCapabilities.recording || this.statusRequestBusy) return;
+              this.statusRequestBusy = true;
+              const side = this.record.armSide;
+              try {
+                const response = await fetch(`/api/record/status?arm_side=${side}`);
+                const result = await response.json();
+                if (side !== this.record.armSide || !result.success) return;
+                this.recordingStatus = result;
+                const job = result.job;
+                if (job && ["completed", "failed"].includes(job.state) && this.lastSaveNotice !== job.request_id) {
+                  this.lastSaveNotice = job.request_id;
+                  this.addLog("recorder", job.state === "completed" ? "stdout" : "stderr", job.message);
+                  this.showAlert(job.message, job.state === "completed" ? "success" : "error");
+                }
+              } catch (error) {
+                // Keep an unfinished job locked on a transient network error.
+              } finally { this.statusRequestBusy = false; }
+            },
             async loadProductCapabilities() {
               const result = await this.apiCall("/api/product/capabilities");
               if (result) this.uiCapabilities = result;
@@ -2070,7 +2154,7 @@
             addLog(process, type, message) {
               // 清理ANSI颜色代码（含ESC前缀）
               // 注意：用 RegExp 构造器避免 Jinja2 误解双方括号为模板变量
-              message = message.replace(
+              message = String(message ?? "").replace(
                 new RegExp("\\x1b\\[" + "[0-9;]*m|\\[0m|\\[3[1-7]m", "g"),
                 "",
               );
@@ -2161,18 +2245,18 @@
                 type = "stdout";
               }
 
-              this.logs.push({ process, type, message });
-              if (this.logs.length > 100) {
-                this.logs.shift();
-              }
-
-              // 自动滚动到底部
-              this.$nextTick(() => {
-                if (this.$refs.logConsole) {
-                  this.$refs.logConsole.scrollTop =
-                    this.$refs.logConsole.scrollHeight;
-                }
-              });
+              this._logQueue ||= [];
+              this._logQueue.push({ process, type, message });
+              if (this._logQueue.length > 100) this._logQueue.shift();
+              if (this._logTimer) return;
+              this._logTimer = setTimeout(() => {
+                this._logTimer = null;
+                const batch = this._logQueue.splice(0);
+                this.logs = [...this.logs, ...batch].slice(-100);
+                if (!document.hidden) this.$nextTick(() => {
+                  if (this.$refs.logConsole) this.$refs.logConsole.scrollTop = this.$refs.logConsole.scrollHeight;
+                });
+              }, 250);
             },
 
             showAlert(message, type = "success") {
@@ -2278,6 +2362,10 @@
                 task: this.record.task,
                 fps: this.record.fps,
                 use_wrist_camera: this.record.useWristCamera,
+                image_qos: this.record.imageQos,
+                image_writer_threads: this.record.imageWriterThreads || (this.record.armSide === "dual_arm" && this.record.useWristCamera ? 6 : 4),
+                encoder_threads: this.record.encoderThreads,
+                vcodec: this.record.vcodec,
               });
             },
 
@@ -2289,6 +2377,7 @@
             },
 
             async controlRecording(command) {
+              if (this.isSaveBusy || this.episodeControlBusy) return;
               const commandDesc = {
                 r: "开始/暂停 Episode",
                 s: "保存 Episode",
@@ -2308,9 +2397,7 @@
               };
 
               if (command === "d" && !window.confirm("确定丢弃当前未保存的 Episode 吗？")) return;
-              if (command === "d" || command === "s") {
-                this.episodeControlBusy = true;
-              }
+              this.episodeControlBusy = true;
 
               const data = {
                 arm_side: this.record.armSide,
@@ -2330,15 +2417,20 @@
                   "POST",
                   data,
                 );
+                if (command === "s" && result.pending && result.request_id) {
+                  this.recordingStatus = {...this.recordingStatus, job: {
+                    request_id: result.request_id, state: "queued", elapsed_s: 0, message: result.message,
+                  }};
+                }
                 if (result.success) {
-                  this.addLog("recorder", "stdout", `✓ ${result.message}`);
-
+                  this.addLog("recorder", "stdout", result.message || "操作已确认");
                 } else {
                   this.addLog("recorder", "stderr", `✗ ${result.message}`);
                 }
               } finally {
                 // 清除忙碌状态
                 this.episodeControlBusy = false;
+                await this.refreshRecordingStatus();
               }
             },
 
